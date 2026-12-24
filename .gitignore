@@ -1,0 +1,14 @@
+# secrets: never upload
+.env
+.env.local
+*.env
+
+# Python
+venv/
+__pycache__/
+*.pyc
+backend/medtriage.db
+
+# Node / Next.js
+node_modules/
+.next/

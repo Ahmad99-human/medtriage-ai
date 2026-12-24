@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+/*
+  MedTriage design tokens
+  ink       #111a2e  text
+  paper     #f5f7fb  app background
+  line      #e0e6f0  borders
+  brand     navy to cobalt, the hospital's identity colour
+  accent    #14b8a6  aqua, used only in the logo pulse and live indicators
+  urgent / caution / stable  triage colours, reserved for clinical status
+*/
+@theme {
+  --color-ink: #111a2e;
+  --color-ink-soft: #4a5670;
+  --color-ink-faint: #8a94a8;
+  --color-paper: #f5f7fb;
+  --color-line: #e0e6f0;
+
+  --color-brand-50: #eef3ff;
+  --color-brand-100: #dce5fd;
+  --color-brand-200: #b4c6f8;
+  --color-brand-600: #2f5ce0;
+  --color-brand-700: #2449c2;
+  --color-brand-800: #18348c;
+  --color-brand-900: #0c1b4d;
+  --color-brand-950: #08123a;
+
+  --color-accent: #14b8a6;
+  --color-accent-soft: #d9f6f2;
+
+  --color-urgent: #c8372d;
+  --color-urgent-soft: #fdecea;
+  --color-caution: #a95f07;
+  --color-caution-soft: #fdf1dd;
+  --color-stable: #1d8155;
+  --color-stable-soft: #e3f5ec;
+}
+
+@theme inline {
+  --font-sans: var(--font-plex), ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-feature-settings: "tnum" 0;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-brand-600);
+  outline-offset: 2px;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--color-ink-faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
