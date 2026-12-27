@@ -45,6 +45,11 @@ export default function DoctorLoginPage() {
         setError("That username and password don't match. Check both and try again.");
         return;
       }
+      if (res.status === 429) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.detail || "Too many wrong attempts. Try again in 15 minutes.");
+        return;
+      }
       if (!res.ok) {
         setError("Sign-in failed on the server. Try again in a moment.");
         return;
