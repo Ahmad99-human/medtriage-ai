@@ -21,9 +21,28 @@ import { Brand, LabTable, MessageComposer, MessageThread, UrgencyBadge } from ".
 import { LabImageInput } from "../../components/lab-image-input";
 
 type Tab = "intake" | "lab" | "doctor";
+type Visit = { wait: number | null; position: number | null; urgency: string; emergency: boolean };
 type IntakeMessage = { sender: "ai" | "patient"; text: string };
 
 const IDLE_SECONDS = 12;
+
+/** Edge fails with a "network" error on ur-PK but accepts ur-IN; Chrome accepts both. Tried in order. */
+function speechLanguages() {
+  return /\bEdg\//.test(navigator.userAgent) ? ["ur-IN", "ur-PK"] : ["ur-PK", "ur-IN"];
+}
+
+function speechErrorText(error: string) {
+  switch (error) {
+    case "not-allowed":
+      return "The microphone is blocked. Click the lock icon next to the web address, allow the microphone, then tap the mic again.";
+    case "audio-capture":
+      return "No microphone was found. Connect one, or type instead.";
+    case "no-speech":
+      return "I didn't hear anything. Tap the mic and speak close to it.";
+    default:
+      return "Voice input isn't available right now. It needs an internet connection. Try again, or type instead.";
+  }
+}
 
 export default function PatientPage() {
   return (
@@ -57,26 +76,38 @@ function PatientPortal() {
   const [unread, setUnread] = useState(0);
   const [patientName, setPatientName] = useState("");
   const [accessError, setAccessError] = useState("");
+  const [visit, setVisit] = useState<Visit>({ wait: null, position: null, urgency: "", emergency: false });
 
   useEffect(() => {
     if (!token) return;
+    let opened = false;
     const fetchStatus = async () => {
       try {
         const res = await fetch(`${API_BASE_URL}/api/patient/${encodeURIComponent(token)}?code=${encodeURIComponent(code)}`);
         const data = await res.json();
         if (res.status === 403 || res.status === 404) {
           setAccessError(data.detail || "This visit could not be opened.");
+          clearInterval(t); // retrying a wrong code would only use up the allowed attempts
           return;
         }
+        if (res.status === 429 && !opened) setAccessError(data.detail || "Too many wrong attempts. Try again later.");
+        if (!res.ok) return;
+        opened = true;
         setAccessError("");
+        setVisit({
+          wait: data.waitMins ?? null,
+          position: data.queuePosition ?? null,
+          urgency: data.urgency === "Awaiting triage" ? "" : data.urgency || "",
+          emergency: data.urgencySource === "danger_sign",
+        });
         if (data.name) setPatientName(data.name);
         setDecision(data.decision || null);
         setUnread(data.unreadMessages || 0);
         if (data.labResults?.length) setLabResults(data.labResults);
       } catch {}
     };
-    fetchStatus();
     const t = setInterval(fetchStatus, 4000);
+    fetchStatus();
     return () => clearInterval(t);
   }, [token, code]);
 
@@ -145,10 +176,23 @@ function PatientPortal() {
         </div>
       </header>
 
+      {/* Stays on screen while scrolling, on every tab, until the doctor has reviewed the case */}
+      {visit.emergency && !decision && (
+        <div role="alert" className="sticky top-0 z-20 bg-urgent text-white shadow-md">
+          <div className="mx-auto flex max-w-6xl items-start gap-3 px-6 py-4">
+            <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0" aria-hidden="true" />
+            <div>
+              <p className="text-lg font-semibold">Your case is marked URGENT. Tell a nurse or the reception desk now.</p>
+              <p className="mt-0.5">Aapka case urgent mark ho gaya hai. Foran nurse ya reception ko batayein.</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       <main className="mx-auto max-w-6xl px-6 py-6">
         {/* Intake stays mounted so the conversation survives tab switches */}
         <div hidden={tab !== "intake"}>
-          <IntakeTab token={token} code={code} active={tab === "intake"} />
+          <IntakeTab token={token} code={code} active={tab === "intake"} visit={visit} setVisit={setVisit} seen={!!decision} />
         </div>
         {tab === "lab" && <LabTab token={token} code={code} labResults={labResults} setLabResults={setLabResults} />}
         {tab === "doctor" && <DoctorTab token={token} code={code} decision={decision} onRead={() => setUnread(0)} />}
@@ -161,7 +205,21 @@ function PatientPortal() {
 /*  Symptom intake with voice mode                                         */
 /* ====================================================================== */
 
-function IntakeTab({ token, code, active }: { token: string; code: string; active: boolean }) {
+function IntakeTab({
+  token,
+  code,
+  active,
+  visit,
+  setVisit,
+  seen,
+}: {
+  token: string;
+  code: string;
+  active: boolean;
+  visit: Visit;
+  setVisit: (v: Visit) => void;
+  seen: boolean;
+}) {
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [messages, setMessages] = useState<IntakeMessage[]>([
@@ -176,11 +234,6 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
     "The pain is severe, about 8 out of 10",
   ]);
   const [summary, setSummary] = useState({ type: "", duration: "", severity: "" });
-  const [triage, setTriage] = useState<{ wait: number | null; position: number | null; urgency: string }>({
-    wait: null,
-    position: null,
-    urgency: "",
-  });
 
   const [voiceMode, setVoiceMode] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -211,23 +264,64 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
     setIsListening(false);
   }, []);
 
+  /** Stop at once and ignore anything still being recognised (leaving voice mode, the tab or the page). */
+  const cancelListening = useCallback(() => {
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    recognition?.abort?.();
+    setIsListening(false);
+  }, []);
+
   const startListening = useCallback(() => {
     if (typeof window === "undefined") return;
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SR) {
-      setVoiceError("Voice input isn't supported in this browser. Use Google Chrome, or type instead.");
+      setVoiceError("Voice input isn't supported in this browser. Use Chrome or Edge, or type instead.");
       return;
     }
-    recognitionRef.current?.abort?.();
-    const recognition = new SR();
-    recognition.lang = "ur-PK";
-    recognition.onstart = () => setIsListening(true);
-    recognition.onend = () => setIsListening(false);
-    recognition.onerror = () => setIsListening(false);
-    recognition.onresult = (event: any) => sendRef.current(event.results[0][0].transcript);
-    recognitionRef.current = recognition;
+    const languages = speechLanguages();
+    const listen = (attempt: number) => {
+      const previous = recognitionRef.current;
+      const recognition = new SR();
+      recognitionRef.current = recognition;
+      previous?.abort?.();
+      const isCurrent = () => recognitionRef.current === recognition; // ignore events from an older attempt
+      let settled = false; // a transcript arrived, or the reason for failing is already shown
+      recognition.lang = languages[attempt];
+      recognition.onstart = () => isCurrent() && setIsListening(true);
+      recognition.onend = () => {
+        if (!isCurrent()) return;
+        setIsListening(false);
+        if (!settled) setVoiceError(speechErrorText("no-speech")); // some browsers end silently
+      };
+      recognition.onerror = (event: { error: string }) => {
+        if (!isCurrent() || event.error === "aborted") return;
+        const languageProblem = event.error === "network" || event.error === "language-not-supported";
+        if (languageProblem && attempt + 1 < languages.length) {
+          listen(attempt + 1);
+          return;
+        }
+        settled = true;
+        setIsListening(false);
+        setAutoVoice(false); // don't push the patient into voice mode when the mic isn't working
+        setVoiceError(speechErrorText(event.error));
+      };
+      recognition.onresult = (event: any) => {
+        if (!isCurrent()) return;
+        const transcript = event.results[0][0].transcript;
+        if (!transcript.trim()) return;
+        settled = true;
+        sendRef.current(transcript);
+      };
+      try {
+        recognition.start();
+      } catch {
+        setIsListening(false);
+        setVoiceError(speechErrorText(""));
+      }
+    };
     setVoiceError("");
-    recognition.start();
+    listen(0);
   }, []);
 
   const speak = useCallback(
@@ -264,8 +358,11 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
         // backend appends `message` itself, so send the history without it
         body: JSON.stringify({ token, code, message: text, history: messagesRef.current.slice(0, -1) }),
       });
-      if (!res.ok) throw new Error("chat");
       const data = await res.json();
+      if (!res.ok) {
+        pushMessage({ sender: "ai", text: `${data.detail || "Something went wrong."} You can also tell the reception desk.` });
+        return;
+      }
       const reply = data.reply || "Shukriya, mazeed batayein?";
       pushMessage({ sender: "ai", text: reply });
       if (data.suggestions?.length) setSuggestions(data.suggestions);
@@ -277,7 +374,12 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
         }));
       }
       if (data.triage) {
-        setTriage({ wait: data.triage.wait_mins, position: data.triage.queue_position, urgency: data.triage.urgency });
+        setVisit({
+          wait: data.triage.wait_mins,
+          position: data.triage.queue_position,
+          urgency: data.triage.urgency,
+          emergency: !!data.triage.emergency,
+        });
       }
       if (voiceModeRef.current) speak(reply);
     } catch {
@@ -307,7 +409,7 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
   const leaveVoiceMode = () => {
     voiceModeRef.current = false;
     window.speechSynthesis?.cancel();
-    stopListening();
+    cancelListening();
     setIsSpeaking(false);
     setVoiceMode(false);
     setAutoVoice(false);
@@ -315,10 +417,10 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
 
   // Idle countdown before offering voice mode
   useEffect(() => {
-    if (!active || !autoVoice || voiceMode || input.trim() || isLoading) return;
+    if (!active || !autoVoice || voiceMode || isListening || input.trim() || isLoading) return;
     const t = setInterval(() => setIdleLeft((s) => Math.max(s - 1, 0)), 1000);
     return () => clearInterval(t);
-  }, [active, autoVoice, voiceMode, input, isLoading]);
+  }, [active, autoVoice, voiceMode, isListening, input, isLoading]);
 
   useEffect(() => {
     if (idleLeft === 0 && autoVoice && !voiceModeRef.current && active) enterVoiceMode(true);
@@ -328,7 +430,7 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
   useEffect(() => {
     if (active) return;
     window.speechSynthesis?.cancel();
-    recognitionRef.current?.stop();
+    recognitionRef.current?.abort?.();
   }, [active]);
   useEffect(
     () => () => {
@@ -348,23 +450,23 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
           <div className="pointer-events-none absolute -right-16 -top-16 h-48 w-48 rounded-full opacity-50 blur-2xl" style={{ background: "radial-gradient(circle, #2f5ce0 0%, transparent 70%)" }} aria-hidden="true" />
           <h2 className="relative text-sm text-brand-100">Estimated wait</h2>
           <div className="tabular mt-1 text-5xl font-semibold">
-            {triage.wait !== null ? (
+            {visit.wait !== null ? (
               <>
-                {triage.wait}
+                {visit.wait}
                 <span className="ml-1.5 text-xl font-medium text-brand-100">min</span>
               </>
             ) : (
-              <span className="block pt-2 text-lg font-medium text-brand-100">Shown after you describe your symptoms</span>
+              <span className="block pt-2 text-lg font-medium text-brand-100">{seen ? "Your doctor has reviewed your case" : "Shown after you describe your symptoms"}</span>
             )}
           </div>
           <dl className="mt-5 space-y-2 border-t border-white/15 pt-4 text-sm">
             <div className="flex justify-between">
               <dt className="text-brand-100">Position in queue</dt>
-              <dd className="tabular font-semibold">{triage.position !== null ? triage.position : "Not yet"}</dd>
+              <dd className="tabular font-semibold">{visit.position !== null ? visit.position : seen ? "Seen by doctor" : "Not yet"}</dd>
             </div>
             <div className="flex items-center justify-between">
               <dt className="text-brand-100">Priority</dt>
-              <dd>{triage.urgency ? <UrgencyBadge urgency={triage.urgency} /> : <span className="text-brand-100">Being assessed</span>}</dd>
+              <dd>{visit.urgency ? <UrgencyBadge urgency={visit.urgency} /> : <span className="text-brand-100">Being assessed</span>}</dd>
             </div>
           </dl>
           <p className="mt-4 text-xs leading-relaxed text-brand-100">
@@ -445,7 +547,7 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
               </button>
               <p className="mt-4 text-sm text-brand-100" aria-live="polite">
                 {isLoading
-                  ? "Understanding what you said"
+                  ? "Understanding what you said. This can take about a minute"
                   : isSpeaking
                   ? "The assistant is speaking"
                   : isListening
@@ -486,7 +588,7 @@ function IntakeTab({ token, code, active }: { token: string; code: string; activ
               ))}
               {isLoading && (
                 <div className="inline-flex items-center gap-2 text-sm text-ink-soft">
-                  <Loader2 className="h-4 w-4 animate-spin" /> The assistant is typing
+                  <Loader2 className="h-4 w-4 animate-spin" /> The assistant is typing. This can take about a minute
                 </div>
               )}
               <div ref={chatEndRef} />
@@ -604,7 +706,7 @@ function LabTab({
           Take a clear photo with the whole page in frame. The values are read automatically and sent to your doctor.
         </p>
         <div className="mt-5">
-          <LabImageInput onFile={uploadFile} busy={uploading} busyText="Reading your report" />
+          <LabImageInput onFile={uploadFile} busy={uploading} busyText="Reading your report. This can take 2 to 3 minutes" />
         </div>
         {error && (
           <p role="alert" className="mt-4 flex gap-2 rounded-lg bg-urgent-soft px-3.5 py-2.5 text-sm text-urgent">

@@ -63,7 +63,7 @@ type Props = {
 export function LabImageInput({
   onFile,
   busy = false,
-  busyText = "Reading the report",
+  busyText = "Reading the report. This can take 2 to 3 minutes",
   disabled = false,
   disabledText = "",
   title = "Add a photo of the report",

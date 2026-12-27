@@ -29,6 +29,10 @@ export type Patient = {
   age: number;
   waitEstimate: string;
   urgency: string;
+  /** Why the urgency was chosen; null for patients triaged before this was recorded */
+  urgencySource?: "danger_sign" | "reported_severity" | "ml_model" | null;
+  /** What the ML model said on its own, before the safety rules */
+  mlUrgency?: string | null;
   symptoms: { type: string; duration: string; severity: string };
   candidateConditions: string[];
   labResults: LabResult[];
@@ -98,6 +102,22 @@ export async function doctorFetch(path: string, init: RequestInit = {}) {
 }
 
 /* ---------- Helpers ---------- */
+
+/** Explains to the doctor why a patient has their priority. */
+export function priorityReason(p: Patient): { title: string; detail: string } | null {
+  if (!p.urgency || p.urgency === "Awaiting triage") return null;
+  const model = p.mlUrgency ? `The triage model alone said ${p.mlUrgency}.` : "";
+  switch (p.urgencySource) {
+    case "danger_sign":
+      return { title: "Danger sign reported", detail: `The safety rule sets these patients to High Priority. ${model}`.trim() };
+    case "reported_severity":
+      return { title: "Raised because of reported severity", detail: `Severity: ${p.symptoms?.severity || "not given"}. ${model}`.trim() };
+    case "ml_model":
+      return { title: "Set by the triage model", detail: "Based on the symptoms. No danger sign was found." };
+    default:
+      return { title: "Reason not recorded", detail: "This patient was triaged before reasons were saved." };
+  }
+}
 
 /** "Hypertension (54.0%)" -> { name: "Hypertension", pct: 54 } */
 export function parseCondition(label: string): { name: string; pct: number | null } {

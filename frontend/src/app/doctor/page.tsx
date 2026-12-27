@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertTriangle,
   LogOut,
   Search,
   Clock,
@@ -23,6 +24,7 @@ import {
   doctorFetch,
   getDoctorSession,
   parseCondition,
+  priorityReason,
 } from "../../lib/api";
 import {
   Brand,
@@ -346,8 +348,13 @@ export default function DoctorDashboard() {
                       <span className="text-ink-soft">, {p.age} y</span>
                     </div>
                     <div className="mt-0.5 truncate text-xs text-ink-soft">{p.symptoms?.type}</div>
-                    <div className="mt-2 flex items-center gap-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       <UrgencyBadge urgency={p.urgency} />
+                      {p.urgencySource === "danger_sign" && !p.decision && (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-urgent">
+                          <AlertTriangle className="h-3 w-3" /> Danger sign
+                        </span>
+                      )}
                       {abnormal > 0 && (
                         <span className="inline-flex items-center gap-1 text-xs text-urgent">
                           <FlaskConical className="h-3 w-3" /> {abnormal} abnormal
@@ -555,6 +562,8 @@ function OverviewTab({
   setTab: (t: Tab) => void;
 }) {
   const conditions = (patient.candidateConditions || []).map(parseCondition);
+  const reason = priorityReason(patient);
+  const uncheckedLabs = (patient.labResults || []).filter((l) => labTone(l.status) === "manual");
   return (
     <div className="grid gap-6 lg:grid-cols-5">
       <section className="rounded-xl border border-line bg-white p-5 lg:col-span-3">
@@ -577,6 +586,17 @@ function OverviewTab({
           <div className="mt-1">
             <UrgencyBadge urgency={patient.urgency} size="md" />
           </div>
+          {reason && (
+            <div
+              className={`mt-3 rounded-lg px-3 py-2.5 text-sm ${
+                patient.urgencySource === "danger_sign" ? "bg-urgent-soft text-urgent" : "bg-paper text-ink"
+              }`}
+            >
+              <div className="text-xs opacity-80">Why this priority</div>
+              <div className="mt-0.5 font-semibold">{reason.title}</div>
+              <p className="mt-0.5 text-xs leading-relaxed">{reason.detail}</p>
+            </div>
+          )}
         </div>
         <div className="mt-5">
           <div className="text-xs text-ink-soft">Possible conditions</div>
@@ -613,7 +633,7 @@ function OverviewTab({
         </div>
         {!patient.labResults?.length ? (
           <p className="mt-3 text-sm text-ink-soft">No lab report uploaded yet.</p>
-        ) : abnormalLabs.length === 0 ? (
+        ) : abnormalLabs.length === 0 && uncheckedLabs.length === 0 ? (
           <p className="mt-3 inline-flex items-center gap-1.5 text-sm text-stable">
             <CheckCircle2 className="h-4 w-4" /> All {patient.labResults.length} values within reference range.
           </p>
@@ -626,6 +646,12 @@ function OverviewTab({
                   <span className="font-semibold text-urgent">{l.value}</span>
                   <span className="ml-2 text-xs text-ink-soft">ref {l.range}</span>
                 </span>
+              </li>
+            ))}
+            {uncheckedLabs.map((l, i) => (
+              <li key={`unchecked-${i}`} className="flex items-center justify-between gap-3 py-2">
+                <span>{l.test}</span>
+                <span className="text-xs font-semibold text-caution">Not confirmed, check the original report</span>
               </li>
             ))}
           </ul>

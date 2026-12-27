@@ -2,9 +2,14 @@ import os
 import re
 import json
 import base64
+from io import BytesIO
 import hashlib
 import secrets
+import threading
+import time
+import unicodedata
 from typing import Optional
+import httpx
 import joblib
 import numpy as np
 import pandas as pd
@@ -12,35 +17,57 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from scipy.sparse import hstack, csr_matrix
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
-from fastapi import FastAPI, UploadFile, File, Form, Depends, Header, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Depends, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from PIL import Image, ImageOps
 from pydantic import BaseModel
-from groq import Groq
 from sqlalchemy import create_engine, Column, String, Integer, Text, DateTime, Boolean, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
 
 load_dotenv()
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-# Groq models. Change them in .env if Groq retires a model (Llama 4 Scout was shut down on 17 July 2026).
-CHAT_MODEL = os.getenv("CHAT_MODEL", "openai/gpt-oss-120b")
-OCR_MODEL = os.getenv("OCR_MODEL", "qwen/qwen3.8-27b")
+# The AI runs on this computer through Ollama. Nothing patients write or upload leaves it.
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")          # must support pictures ("vision")
+# 0 = processor only. Small graphics cards crash while reading pictures. Set to -1 to let Ollama decide.
+OLLAMA_NUM_GPU = int(os.getenv("OLLAMA_NUM_GPU", "0"))
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "600"))        # seconds
 MAX_LAB_IMAGE_MB = 4
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./medtriage.db")
 
-# Doctor account seeded on first run. Change these in .env.
-DOCTOR_USERNAME = os.getenv("DOCTOR_USERNAME", "doctor")
-DOCTOR_PASSWORD = os.getenv("DOCTOR_PASSWORD", "doctor123")
+# Passwords that used to be written in this file. Anyone who has seen the code knows them.
+OLD_DEFAULT_PASSWORDS = ("doctor123", "reception123")
+MIN_PASSWORD_LENGTH = 10
+
+
+def staff_password(name: str) -> str:
+    """Staff passwords come only from .env; the backend will not start with a missing or weak one."""
+    value = os.getenv(name, "").strip()
+    if len(value) < MIN_PASSWORD_LENGTH or value in OLD_DEFAULT_PASSWORDS:
+        raise SystemExit(
+            f"{name} is missing or too weak. Set {name} in backend/.env "
+            f"(at least {MIN_PASSWORD_LENGTH} characters), then start the backend again."
+        )
+    return value
+
+
+# Staff accounts. To change a password, change it in .env and restart the backend.
+DOCTOR_USERNAME = os.getenv("DOCTOR_USERNAME", "doctor").strip().lower()
+DOCTOR_PASSWORD = staff_password("DOCTOR_PASSWORD")
 DOCTOR_NAME = os.getenv("DOCTOR_NAME", "Dr. Ayesha Khan")
 DOCTOR_SPECIALTY = os.getenv("DOCTOR_SPECIALTY", "General OPD")
-# Reception desk account, also seeded on first run.
-RECEPTION_USERNAME = os.getenv("RECEPTION_USERNAME", "reception")
-RECEPTION_PASSWORD = os.getenv("RECEPTION_PASSWORD", "reception123")
+RECEPTION_USERNAME = os.getenv("RECEPTION_USERNAME", "reception").strip().lower()
+RECEPTION_PASSWORD = staff_password("RECEPTION_PASSWORD")
 RECEPTION_NAME = os.getenv("RECEPTION_NAME", "Reception Desk")
 SESSION_HOURS = 12
 # Letters and digits that are hard to confuse on a printed slip (no 0/O, 1/I/L)
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+def new_access_code() -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(4))
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, connect_args=connect_args)
@@ -65,6 +92,8 @@ class PatientRecord(Base):
     gender = Column(String, nullable=True)
     access_code = Column(String, nullable=True)   # secret code printed on the token slip
     created_at = Column(String, nullable=True)    # ISO time the patient was registered
+    urgency_source = Column(String, nullable=True)  # why: "danger_sign", "reported_severity" or "ml_model"
+    ml_urgency = Column(String, nullable=True)      # what the ML model said on its own
 
 
 class Doctor(Base):
@@ -103,7 +132,8 @@ Base.metadata.create_all(bind=engine)
 def ensure_columns():
     """Add columns introduced after the first release to an existing database (keeps old data)."""
     new_columns = {
-        "patients": {"phone": "VARCHAR", "gender": "VARCHAR", "access_code": "VARCHAR", "created_at": "VARCHAR"},
+        "patients": {"phone": "VARCHAR", "gender": "VARCHAR", "access_code": "VARCHAR", "created_at": "VARCHAR",
+                     "urgency_source": "VARCHAR", "ml_urgency": "VARCHAR"},
         "doctors": {"role": "VARCHAR"},
     }
     insp = inspect(engine)
@@ -175,37 +205,51 @@ def seed_initial_patients():
         db.commit()
     db.close()
 
-def seed_doctor_account():
+def ensure_access_codes():
+    """Every patient needs a slip code, including the samples and records made before codes existed."""
     db = SessionLocal()
-    if db.query(Doctor).count() == 0:
-        db.add(Doctor(
-            username=DOCTOR_USERNAME,
-            full_name=DOCTOR_NAME,
-            specialty=DOCTOR_SPECIALTY,
-            password_hash=hash_password(DOCTOR_PASSWORD),
-            role="doctor",
-        ))
-        db.commit()
+    for record in db.query(PatientRecord).all():
+        if not record.access_code:
+            record.access_code = new_access_code()
+    db.commit()
     db.close()
 
-def seed_reception_account():
+def sync_staff_account(username: str, password: str, full_name: str, specialty: str, role: str):
+    """Create the account, or bring its password in line with .env. A changed password signs everyone out."""
     db = SessionLocal()
-    if not db.get(Doctor, RECEPTION_USERNAME):
+    account = db.get(Doctor, username)
+    if not account:
         db.add(Doctor(
-            username=RECEPTION_USERNAME,
-            full_name=RECEPTION_NAME,
-            specialty="OPD Reception",
-            password_hash=hash_password(RECEPTION_PASSWORD),
-            role="reception",
+            username=username,
+            full_name=full_name,
+            specialty=specialty,
+            password_hash=hash_password(password),
+            role=role,
         ))
-        db.commit()
+    elif not verify_password(password, account.password_hash):
+        account.password_hash = hash_password(password)
+        db.query(DoctorSession).filter(DoctorSession.username == username).delete()
+    db.commit()
+    db.close()
+
+def lock_default_password_accounts():
+    """Any other account still on an old default password gets a random one, so it can't be used."""
+    db = SessionLocal()
+    for account in db.query(Doctor).all():
+        if any(verify_password(p, account.password_hash) for p in OLD_DEFAULT_PASSWORDS):
+            account.password_hash = hash_password(secrets.token_urlsafe(32))
+            db.query(DoctorSession).filter(DoctorSession.username == account.username).delete()
+            print(f"Account '{account.username}' was using an old default password and has been locked.")
+    db.commit()
     db.close()
 
 seed_initial_patients()
-seed_doctor_account()
-seed_reception_account()
+ensure_access_codes()
+sync_staff_account(DOCTOR_USERNAME, DOCTOR_PASSWORD, DOCTOR_NAME, DOCTOR_SPECIALTY, "doctor")
+sync_staff_account(RECEPTION_USERNAME, RECEPTION_PASSWORD, RECEPTION_NAME, "OPD Reception", "reception")
+lock_default_password_accounts()
 
-BACKEND_VERSION = "2.3 (lab reader fits free plan)"
+BACKEND_VERSION = "3.0 (local AI with Ollama)"
 app = FastAPI(title="MedTriage AI Cloud Backend", version=BACKEND_VERSION)
 print(f"MedTriage backend {BACKEND_VERSION} is starting: reception desk and access codes are enabled.")
 
@@ -217,7 +261,53 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-groq_client = Groq(api_key=GROQ_API_KEY)
+
+class AIError(Exception):
+    """The local AI could not answer. The message is safe to show on screen."""
+
+
+def ask_ollama(messages: list, schema: dict, max_tokens: int, temperature: float = 0.2) -> dict:
+    """One request to the local model. The JSON schema makes Ollama return exactly these fields."""
+    try:
+        res = httpx.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": messages,
+                "stream": False,
+                "think": False,
+                "format": schema,
+                "keep_alive": "2h",   # loading the model is slow, so keep it in memory
+                "options": {
+                    "temperature": temperature,
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_predict": max_tokens,
+                    "num_gpu": OLLAMA_NUM_GPU,
+                },
+            },
+            timeout=httpx.Timeout(OLLAMA_TIMEOUT, connect=5),
+        )
+        data = res.json()
+    except httpx.ConnectError:
+        raise AIError("The AI is not running. Open the Ollama app on the server computer and try again.")
+    except httpx.TimeoutException:
+        raise AIError("The AI took too long to answer. Try again in a moment.")
+    except (httpx.HTTPError, ValueError) as exc:
+        raise AIError(f"The AI connection failed ({exc.__class__.__name__}). Try again.")
+    if res.status_code == 404:
+        raise AIError(f"The AI model is not installed. Run: ollama pull {OLLAMA_MODEL}")
+    if res.status_code != 200 or data.get("error"):
+        print(f"[ollama] {res.status_code}: {data.get('error')}")
+        raise AIError("The AI stopped while working. Try again in a moment.")
+    if data.get("done_reason") == "length":
+        raise AIError("The AI's answer was cut off. Try again.")
+    try:
+        answer = json.loads(data["message"]["content"])
+    except (KeyError, TypeError, ValueError):
+        raise AIError("The AI gave an unreadable answer. Try again.")
+    if not isinstance(answer, dict):
+        raise AIError("The AI gave an unreadable answer. Try again.")
+    return answer
 
 triage_bundle = joblib.load("triage_model_bundle.joblib")
 waittime_bundle = joblib.load("waittime_model_bundle.joblib")
@@ -272,7 +362,7 @@ def extract_red_flags(text: str) -> csr_matrix:
     flags = [[int(any(kw in t for kw in keywords)) for keywords in red_flag_keywords.values()]]
     return csr_matrix(flags)
 
-def run_ml_triage(english_symptom_summary: str, queue_pos: int, age: int = 38):
+def run_ml_triage(english_symptom_summary: str):
     cleaned = clean_clinical_text(english_symptom_summary)
     vec = tfidf.transform([cleaned])
     flags = extract_red_flags(cleaned)
@@ -288,21 +378,56 @@ def run_ml_triage(english_symptom_summary: str, queue_pos: int, age: int = 38):
         for i in top3_idx
     ]
 
+    return predicted_urgency, top3_conditions
+
+# ---------- Queue order and waiting time ----------
+
+QUEUE_RANK = {"High Priority": 0, "Moderate": 1, "Low": 2}   # anything else (not triaged yet) comes last
+
+def queue_order(record: PatientRecord):
+    """One order for everyone: the doctor's list and the position shown to patients."""
+    number = re.search(r"\d+", record.token or "")
+    return (
+        record.doctor_decision is not None,
+        QUEUE_RANK.get(record.urgency, 3),
+        record.created_at or "",
+        int(number.group()) if number else 0,
+    )
+
+def waiting_patients(db: Session) -> list:
+    """Triaged patients the doctor has not seen yet, first in line first."""
+    records = db.query(PatientRecord).filter(PatientRecord.doctor_decision.is_(None)).all()
+    return sorted((r for r in records if r.urgency in QUEUE_RANK), key=queue_order)
+
+def queue_position(db: Session, token: str) -> Optional[int]:
+    """1 = next in line. None when the patient is already seen or not triaged yet."""
+    tokens = [r.token for r in waiting_patients(db)]
+    return tokens.index(token) + 1 if token in tokens else None
+
+def refresh_wait_estimates(db: Session):
+    """Re-estimate every waiting patient. Call it whenever the queue changes."""
+    waiting = waiting_patients(db)
+    if not waiting:
+        return
     now = datetime.now()
-    wait_row = pd.DataFrame([{
-        "queue_position": queue_pos,
-        "in_consult": 1 if queue_pos > 0 else 0,
-        "elapsed_in_room": 6.0 if queue_pos > 0 else 0.0,
+    rows = pd.DataFrame([{
+        "queue_position": ahead,   # the model was trained on the number of patients AHEAD
+        "in_consult": 1 if ahead > 0 else 0,
+        "elapsed_in_room": 6.0 if ahead > 0 else 0.0,
         "prev_avg_dur": default_avg_dur,
         "checkin_hour": now.hour + now.minute / 60.0,
         "arrival_offset_mins": -5.0,
         "day_of_week": now.weekday(),
-        "age": age,
+        "age": r.age if r.age is not None else 38,
         "scheduling_interval": 3,
-    }])[wait_feature_cols]
+    } for ahead, r in enumerate(waiting)])[wait_feature_cols]
+    for r, mins in zip(waiting, np.clip(waittime_model.predict(rows), 2.0, 120.0)):
+        r.wait_estimate = f"{round(float(mins))} mins"
+    db.commit()
 
-    est_wait = round(float(np.clip(waittime_model.predict(wait_row)[0], 2.0, 120.0)))
-    return predicted_urgency, top3_conditions, est_wait
+def wait_minutes(record: PatientRecord) -> Optional[int]:
+    m = re.match(r"(\d+) mins", record.wait_estimate or "")
+    return int(m.group(1)) if m else None
 
 SYSTEM_PROMPT = """
 You are the intake assistant inside a hospital OPD in Lahore, Pakistan.
@@ -339,29 +464,56 @@ Rules:
   reaction), set "emergency": true. Your reply must say their case has been marked URGENT
   for the doctor, and that they should immediately tell the nearest nurse or the reception
   desk. Keep it calm and short.
+- A danger sign the patient says they do NOT have ("no chest pain", "behosh nahi hua") is not
+  an emergency. In english_clinical_text write it as "No chest pain" or "Denies chest pain".
 - Reply in the same language style as the patient (English or Roman Urdu), 1-2 sentences.
 - "suggestions" must be 3 short ANSWERS the patient could give to YOUR question, written as
   the patient would say them (e.g. "Kal raat se", "Bohat tez dard hai"). Never put advice or
   actions in suggestions.
 
-Always respond strictly in valid JSON with this exact schema:
-{
-  "reply": "Your short reply to the patient",
-  "suggestions": ["Possible patient answer 1", "Possible patient answer 2", "Possible patient answer 3"],
-  "extracted_summary": {
-    "type": "Extracted symptom type or 'Awaiting input...'",
-    "duration": "Extracted duration or 'Awaiting input...'",
-    "severity": "Extracted severity or 'Awaiting input...'"
-  },
-  "english_clinical_text": "Concise English clinical description of ALL symptoms so far, for ML classification",
-  "severity_level": "unknown | mild | moderate | severe",
-  "emergency": false
-}
+Respond with one compact JSON object, no line breaks. Fill the fields in this order:
+1. "english_clinical_text": short English clinical description of ALL symptoms so far.
+2. "extracted_summary": {"type", "duration", "severity"} in short English, from EVERYTHING the
+   patient has said so far. "kal raat se" means duration "since last night". Write
+   "Awaiting input..." only for something the patient has not mentioned at all.
+3. "severity_level": unknown, mild, moderate or severe.
+4. "emergency": true or false.
+5. "reply": your short reply. Ask only about something still "Awaiting input...". Never ask again
+   about something already answered. If nothing is missing, thank them and say the doctor has it.
+6. "suggestions": 3 short possible answers to your question, in the patient's language.
 
 severity_level rules: "severe" = 7-10 out of 10, or words like severe, unbearable, bohat tez,
 shadeed, bardasht se bahar. "moderate" = 4-6 out of 10, or theek theek, kaafi. "mild" = 1-3,
 or halka, thoda sa. "unknown" until the patient has told you how bad it is.
 """
+
+_TEXT = {"type": "string"}
+CHAT_SCHEMA = {   # the model fills these in order: facts first, so the reply can use them
+    "type": "object",
+    "properties": {
+        "english_clinical_text": _TEXT,
+        "extracted_summary": {
+            "type": "object",
+            "properties": {"type": _TEXT, "duration": _TEXT, "severity": _TEXT},
+            "required": ["type", "duration", "severity"],
+        },
+        "severity_level": {"type": "string", "enum": ["unknown", "mild", "moderate", "severe"]},
+        "emergency": {"type": "boolean"},
+        "reply": _TEXT,
+        "suggestions": {"type": "array", "items": _TEXT, "maxItems": 3},
+    },
+    "required": ["english_clinical_text", "extracted_summary", "severity_level", "emergency", "reply", "suggestions"],
+}
+
+def warm_up_ai():
+    """Load the model and the instructions at startup, so the first patient doesn't wait for it."""
+    try:
+        ask_ollama(
+            [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "Hello"}], CHAT_SCHEMA, 400
+        )
+        print(f"[ollama] {OLLAMA_MODEL} is ready.")
+    except AIError as exc:
+        print(f"[ollama] Not ready: {exc}")
 
 # Danger signs that always send a patient to the top of the doctor's queue,
 # whatever the ML model predicts (the training data has no emergency cases).
@@ -380,9 +532,68 @@ RED_FLAG_TERMS = [
 
 _RED_FLAG_RE = re.compile(r"\b(" + "|".join(re.escape(t) for t in RED_FLAG_TERMS) + r")")
 
+# Denied symptoms ("no chest pain", "seene mein dard nahi hai") must not count as present.
+# When the wording is unclear the symptom is kept: a false alarm is safer than a missed emergency.
+_OTHER_SYMPTOMS = [
+    "fever", "high fever", "cough", "vomiting", "nausea", "headache", "dizziness", "bleeding",
+    "swelling", "weakness", "numbness", "rash", "diarrhea", "diarrhoea", "injury", "breathlessness",
+    "palpitations", "blurred vision", "wheezing", "chills", "pain",
+]
+_DANGER = "(?:" + "|".join(re.escape(t) for t in sorted(RED_FLAG_TERMS, key=len, reverse=True)) + ")"
+_SYMPTOM = "(?:" + "|".join(re.escape(t) for t in sorted(RED_FLAG_TERMS + _OTHER_SYMPTOMS, key=len, reverse=True)) + r")\w*\b"
+_ITEM = (
+    r"(?:(?:any|an?|the|known|reported|associated|current|recent|signs? of|symptoms? of|history of|episodes? of|evidence of)\s+)*"
+    + _SYMPTOM
+)
+# "no A", "no A or B", "denies A, B, or C". A comma list without "or" stops at the first item,
+# because "no fever, chest pain since morning" means the chest pain is real.
+_DENIED_EN = re.compile(
+    r"(?:\b(?:no|not|denies|denied|denying|without|never had|(?:not|never) (?:have|having|had))|n't (?:have|had))\s+"
+    + _ITEM + rf"(?:(?:\s*,\s*{_ITEM})*\s*,?\s*n?or\s+{_ITEM}(?:\s+n?or\s+{_ITEM})*)?"
+)
+_DENIED_EN_UNDO = re.compile(
+    r"\s*(?:before|earlier|until|till|previously|initially|at first|yesterday|relief|improvement|medicine|anymore|any more)\b"
+)
+_DENIED_UR = re.compile(
+    r"\b" + _DANGER + r"\w*(?:\s+(?:bhi|bilkul|wagera))*\s+(?:nahi|nahin|nai)"
+    r"(?=\s*(?:$|[,.;!])|\s+(?:hai|hain|hua|hui|huwa|hoi|ho raha|ho rahi|hota|hoti|lagi|laga|para|pada|aya|aaya)\b"
+    r"(?!\s+(?:tha|thi|kam|theek|thik|khatam|band|control|bardasht|pehle)\b))"
+)
+
+# The same danger signs in Urdu script, which is what voice input produces.
+_UR_GAP = r"(?:(?!نہیں)\w+\s+){0,2}"   # "سینے میں بہت تیز درد"
+_DANGER_URDU = "(?:" + "|".join([
+    r"بے\s?ہوش", r"بیہوش", r"ہوش\s+(?:نہیں|کھو)", r"غشی",
+    r"سر\s+(?:پر|پہ|میں)\s+" + _UR_GAP + r"چوٹ",
+    r"(?:سینے|سینہ|چھاتی)\s+(?:میں|پر)\s+" + _UR_GAP + r"(?:درد|دباؤ|جکڑن)", r"چیسٹ\s+پین",
+    r"دل\s+کا\s+دورہ", r"ہارٹ\s+اٹیک",
+    r"سانس\s+(?:نہیں|پھول|رک|اکھڑ)", r"سانس\s+لینے\s+میں\s+" + _UR_GAP + r"(?:دشواری|مشکل|تکلیف|مسئلہ)", r"دم\s+گھٹ",
+    r"دور(?:ہ|ے)\s+(?:پڑ|آ)", r"مرگی",
+    r"بہت\s+(?:زیادہ\s+)?خون", r"خون\s+(?:بہہ?\b|نہیں\s+رک|کی\s+الٹی)",
+    r"فالج", r"منہ\s+ٹیڑھا",
+    r"گلا\s+(?:بند|سوج)",
+]) + ")"
+_RED_FLAG_URDU_RE = re.compile(r"\b" + _DANGER_URDU)
+_DENIED_URDU = re.compile(
+    r"\b" + _DANGER_URDU + r"\w*(?:\s+(?:بھی|بالکل|وغیرہ))*\s+نہیں"
+    r"(?=\s*(?:$|[,.;!،؛۔])|\s+(?:ہے|ہیں|ہوا|ہوئی|ہوئے|ہو\s+رہا|ہو\s+رہی|ہوتا|ہوتی|لگی|لگا|پڑا|پڑی|پڑے|آیا|آئی)\b"
+    r"(?!\s+(?:تھا|تھی|تھے|کم|ٹھیک|ختم|بند|کنٹرول|برداشت|پہلے)\b))"
+)
+_URDU_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ه": "ہ", "ة": "ہ", "ۃ": "ہ", "\u200c": " ", "\u200d": None, "\u2019": "'"})
+
+def normalise_text(text) -> str:
+    """Lower case, one spelling per Urdu letter (keyboards differ), no vowel marks."""
+    t = unicodedata.normalize("NFC", str(text or "")).lower().translate(_URDU_LETTERS)
+    return re.sub("[\u064b-\u0652\u0670]", "", t)
+
+def remove_denied_symptoms(text) -> str:
+    t = normalise_text(text)
+    t = _DENIED_EN.sub(lambda m: m.group() if _DENIED_EN_UNDO.match(t, m.end()) else " . ", t)
+    return _DENIED_URDU.sub(" . ", _DENIED_UR.sub(" . ", t))
+
 def has_red_flag(*texts) -> bool:
-    t = " ".join(str(x) for x in texts if x).lower()
-    return bool(_RED_FLAG_RE.search(t))
+    remaining = [remove_denied_symptoms(x) for x in texts if x]
+    return any(_RED_FLAG_RE.search(t) or _RED_FLAG_URDU_RE.search(t) for t in remaining)
 
 URGENCY_RANK = {"Low": 0, "Moderate": 1, "High Priority": 2}
 SEVERITY_FLOOR = {"severe": "High Priority", "moderate": "Moderate"}
@@ -426,6 +637,8 @@ def format_patient(record: PatientRecord):
         "age": record.age,
         "waitEstimate": record.wait_estimate,
         "urgency": record.urgency,
+        "urgencySource": record.urgency_source,
+        "mlUrgency": record.ml_urgency,
         "symptoms": {
             "type": record.symptom_type,
             "duration": record.symptom_duration,
@@ -496,18 +709,65 @@ def require_doctor(staff: Doctor = Depends(require_staff)) -> Doctor:
         raise HTTPException(status_code=403, detail="Doctors only")
     return staff
 
-def check_patient_access(db: Session, token: str, code: Optional[str]) -> PatientRecord:
+class GuessLimiter:
+    """Blocks repeated wrong guesses. Counts are in memory, so they reset when the backend restarts."""
+    WINDOW = 15 * 60       # seconds
+    PER_DEVICE = 5         # wrong guesses for one account from one device
+    PER_ACCOUNT = 30       # wrong guesses for one account from everywhere
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._wrong = {}   # key -> times of recent wrong guesses
+
+    def check(self, account: str, device: str, is_correct) -> bool:
+        """Runs is_correct() unless blocked. The lock stops parallel requests from slipping past the limit."""
+        with self._lock:
+            cutoff = time.monotonic() - self.WINDOW
+            if len(self._wrong) > 5000:
+                self._wrong = {k: v for k, v in self._wrong.items() if v[-1] > cutoff}
+            keys = {(account, device): self.PER_DEVICE, (account, None): self.PER_ACCOUNT}
+            recent = {k: [t for t in self._wrong.get(k, []) if t > cutoff] for k in keys}
+            for k, limit in keys.items():
+                if len(recent[k]) >= limit:
+                    minutes = int((recent[k][-limit] - cutoff) // 60) + 1
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Too many wrong attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+                    )
+            if is_correct():
+                self._wrong.pop((account, device), None)
+                return True
+            for k in keys:
+                self._wrong[k] = recent[k] + [time.monotonic()]
+            return False
+
+login_limiter = GuessLimiter()
+code_limiter = GuessLimiter()
+
+def device_of(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+def check_patient_access(db: Session, token: str, code: Optional[str], request: Request) -> PatientRecord:
     """A patient may only open their own record: token must exist and the slip code must match."""
     record = db.query(PatientRecord).filter(PatientRecord.token == token.strip().upper()).first()
     if not record:
         raise HTTPException(status_code=404, detail="Token not found. Please check your slip or ask at reception.")
-    if record.access_code and (code or "").strip().upper() != record.access_code:
+    given = (code or "").strip().upper().encode()
+    expected = record.access_code or ""
+    if not code_limiter.check(
+        record.token, device_of(request), lambda: bool(expected) and secrets.compare_digest(given, expected.encode())
+    ):
         raise HTTPException(status_code=403, detail="That code does not match this token.")
     return record
 
 def next_token(db: Session) -> str:
     numbers = [int(m.group(1)) for (t,) in db.query(PatientRecord.token).all() if (m := re.fullmatch(r"T-(\d+)", t or ""))]
     return f"T-{max(numbers + [100]) + 1}"
+
+with SessionLocal() as _db:
+    refresh_wait_estimates(_db)
+
+threading.Thread(target=warm_up_ai, daemon=True).start()
 
 @app.get("/")
 def health_check():
@@ -516,9 +776,12 @@ def health_check():
 # ---------- Doctor authentication ----------
 
 @app.post("/api/doctor/login")
-def doctor_login(req: LoginRequest, db: Session = Depends(get_db)):
-    doctor = db.get(Doctor, req.username.strip().lower())
-    if not doctor or not verify_password(req.password, doctor.password_hash):
+def doctor_login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
+    username = req.username.strip().lower()
+    doctor = db.get(Doctor, username)
+    if not login_limiter.check(
+        username, device_of(request), lambda: bool(doctor) and verify_password(req.password, doctor.password_hash)
+    ):
         raise HTTPException(status_code=401, detail="Incorrect username or password")
     db.query(DoctorSession).filter(DoctorSession.expires_at < datetime.now()).delete()
     session = DoctorSession(
@@ -544,8 +807,8 @@ def doctor_logout(authorization: Optional[str] = Header(default=None), db: Sessi
     return {"status": "signed_out"}
 
 @app.post("/api/chat")
-def chat_intake(req: ChatRequest, db: Session = Depends(get_db)):
-    check_patient_access(db, req.token, req.code)
+def chat_intake(req: ChatRequest, request: Request, db: Session = Depends(get_db)):
+    record = check_patient_access(db, req.token, req.code, request)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     # Send enough history that the AI remembers who the patient is (e.g. "mera dost")
     for msg in req.history[-20:]:
@@ -553,46 +816,38 @@ def chat_intake(req: ChatRequest, db: Session = Depends(get_db)):
         messages.append({"role": role, "content": msg.get("text", "")})
     messages.append({"role": "user", "content": req.message})
 
-    completion = groq_client.chat.completions.create(
-        model=CHAT_MODEL,
-        messages=messages,
-        response_format={"type": "json_object"},
-        temperature=0.4,
-    )
-
-    ai_json = json.loads(completion.choices[0].message.content)
+    try:
+        ai_json = ask_ollama(messages, CHAT_SCHEMA, 500)
+    except AIError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     english_text = ai_json.get("english_clinical_text") or req.message
-    total_patients = db.query(PatientRecord).count()
-
-    record = db.query(PatientRecord).filter(PatientRecord.token == req.token).first()
-    queue_pos = total_patients if record else total_patients + 1
-
-    urgency, conditions, wait_mins = run_ml_triage(english_text, queue_pos, record.age if record and record.age else 38)
+    urgency, conditions = run_ml_triage(remove_denied_symptoms(english_text))
     summary = ai_json.get("extracted_summary", {})
 
     # Safety override: danger signs always go to the top of the doctor's queue.
     # Checks the AI's flag, this message, the summary, and what was recorded earlier.
-    emergency = bool(ai_json.get("emergency")) or has_red_flag(
+    # Once a danger sign is recorded it stays until the doctor has seen the patient.
+    still_flagged = record.urgency_source == "danger_sign" and not record.doctor_decision
+    emergency = still_flagged or bool(ai_json.get("emergency")) or has_red_flag(
         english_text,
         req.message,
-        json.dumps(summary),
-        record.symptom_type if record else "",
+        *summary.values(),
+        record.symptom_type,
     )
     severity_level = severity_level_from(ai_json.get("severity_level"), summary.get("severity", ""))
     ml_urgency = urgency
     urgency, urgency_source = combine_urgency(ml_urgency, severity_level, emergency)
 
-    if not record:
-        record = PatientRecord(token=req.token, name=f"Walk-in Patient ({req.token})", age=36)
-        db.add(record)
-
-    record.wait_estimate = f"{wait_mins} mins"
     record.urgency = urgency
+    record.urgency_source = urgency_source
+    record.ml_urgency = ml_urgency
     record.symptom_type = summary.get("type", english_text)
     record.symptom_duration = summary.get("duration", "Recent")
     record.symptom_severity = summary.get("severity", "Moderate")
     record.candidate_conditions = json.dumps(conditions)
     db.commit()
+    refresh_wait_estimates(db)   # a new urgency can move other patients too
+    position = queue_position(db, record.token)
 
     return {
         "reply": ai_json.get("reply", "Shukriya, mazeed batayein?"),
@@ -601,8 +856,8 @@ def chat_intake(req: ChatRequest, db: Session = Depends(get_db)):
         "triage": {
             "urgency": urgency,
             "conditions": conditions,
-            "wait_mins": wait_mins,
-            "queue_position": queue_pos,
+            "wait_mins": wait_minutes(record) if position else None,
+            "queue_position": position,
             "emergency": emergency,
             "ml_urgency": ml_urgency,
             "severity_level": severity_level,
@@ -612,7 +867,6 @@ def chat_intake(req: ChatRequest, db: Session = Depends(get_db)):
 
 # ---------- Lab report verification (our own rule layer on top of the vision model) ----------
 
-ALLOWED_LAB_STATUS = {"Normal", "Abnormal (High)", "Abnormal (Low)", "Manual Verification Required"}
 _NUM = r"[-+]?\d+(?:\.\d+)?"
 
 def _first_number(text):
@@ -648,135 +902,65 @@ def status_from_range(value, ref_range):
     return "Normal"
 
 def verify_lab_results(labs):
-    """The vision model reads the report; this code re-checks every value against its range.
-    statusSource tells the doctor which one decided the flag."""
+    """The vision model reads the report; this code compares every value with its range."""
     checked = []
     for lab in labs if isinstance(labs, list) else []:
         if not isinstance(lab, dict) or not lab.get("test"):
             continue
-        ai_status = str(lab.get("status", "")).strip()
-        if ai_status not in ALLOWED_LAB_STATUS:
-            ai_status = "Manual Verification Required"
-        rule_status = None if ai_status == "Manual Verification Required" else status_from_range(lab.get("value"), lab.get("range"))
+        # The model only copies the table. Our code decides the flag from the numbers;
+        # anything it can't decide goes to the doctor for a manual check.
+        rule_status = None if lab.get("readable") is False else status_from_range(lab.get("value"), lab.get("range"))
         checked.append({
             "test": str(lab.get("test", "")).strip(),
             "value": str(lab.get("value", "")).strip(),
             "range": str(lab.get("range", "")).strip(),
-            "status": rule_status or ai_status,
-            "aiStatus": ai_status,
-            "statusSource": "range check" if rule_status else "ai",
-            "corrected": bool(rule_status and rule_status != ai_status),
+            "status": rule_status or "Manual Verification Required",
+            "statusSource": "range check" if rule_status else "unreadable",
         })
     return checked
 
 # ---------- Reading lab images ----------
 
-def extract_json_object(text: str) -> dict:
-    """Pulls the JSON object out of a model reply, even if it added thinking or ``` fences around it."""
-    if not text:
-        raise ValueError("empty reply from the vision model")
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("the vision model did not return JSON")
-        return json.loads(text[start:end + 1])
+LAB_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "labResults": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"test": _TEXT, "value": _TEXT, "range": _TEXT, "readable": {"type": "boolean"}},
+                "required": ["test", "value", "range", "readable"],
+            },
+        }
+    },
+    "required": ["labResults"],
+}
 
-def short_error(exc: Exception) -> str:
-    msg = str(getattr(exc, "message", "") or exc)
-    status = getattr(exc, "status_code", None)
-    msg = re.sub(r"\s+", " ", msg).strip()
-    if len(msg) > 160:
-        msg = msg[:157] + "..."
-    return f"{status}: {msg}" if status else (msg or exc.__class__.__name__)
+LAB_PROMPT = """Copy every row of the results table in this lab report image.
+For each row give the test name, the measured value with its unit, and the reference range, exactly as printed.
+Do not calculate, correct or guess. If a value or range is blurred or missing, set "readable" to false."""
 
-def shrink_data_url(image_url: str, max_side: int = 1280) -> str:
-    """Re-encodes the image smaller (needs Pillow). Returns the original if Pillow is missing."""
-    try:
-        from io import BytesIO
-        from PIL import Image
-    except ImportError:
-        return image_url
-    raw = base64.b64decode(image_url.split(",", 1)[1])
-    img = Image.open(BytesIO(raw))
+LAB_IMAGE_SIDE = 1000   # longest side in pixels; larger pictures take much longer to read
+
+def prepare_lab_image(image_bytes: bytes) -> str:
+    img = ImageOps.exif_transpose(Image.open(BytesIO(image_bytes)))   # phone photos can be stored sideways
     img = img.convert("RGB")
-    img.thumbnail((max_side, max_side))
+    img.thumbnail((LAB_IMAGE_SIDE, LAB_IMAGE_SIDE), Image.Resampling.LANCZOS)
     out = BytesIO()
-    img.save(out, format="JPEG", quality=80)
-    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode("utf-8")
+    img.save(out, format="PNG")
+    return base64.b64encode(out.getvalue()).decode("ascii")
 
-def read_lab_image(prompt: str, image_url: str, token: str) -> dict:
-    """
-    Reads a lab report photo with the Groq vision model, staying inside the free plan (8K tokens per minute):
-      - thinking is switched off and the reply is capped, so the request stays small
-      - if Groq says the request is too large, the photo is shrunk and the reply cap lowered, then retried
-      - if strict JSON mode fails, it retries as plain text and the JSON is cut out of the reply
-    """
-    use_json, use_reasoning_off, max_tokens, shrunk = True, True, 2048, False
-    last_exc: Exception = RuntimeError("no attempt made")
-    for attempt in range(5):
-        extra = {}
-        if use_json:
-            extra["response_format"] = {"type": "json_object"}
-        if use_reasoning_off:
-            extra["reasoning_effort"] = "none"
-            if use_json:
-                extra["reasoning_format"] = "hidden"
-        try:
-            res = groq_client.chat.completions.create(
-                model=OCR_MODEL,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                }],
-                temperature=0.1,
-                max_completion_tokens=max_tokens,
-                **extra,
-            )
-            parsed = extract_json_object(res.choices[0].message.content or "")
-            if not isinstance(parsed, dict):
-                raise ValueError("the vision model returned a list, not an object")
-            return parsed
-        except Exception as exc:
-            last_exc = exc
-            msg = str(exc).lower()
-            status = getattr(exc, "status_code", None)
-            print(f"[ocr-lab] attempt {attempt + 1} failed for {token}: {short_error(exc)}")
-            if "too large" in msg or status == 413:
-                if shrunk and max_tokens <= 1024:
-                    break
-                if not shrunk:
-                    image_url, shrunk = shrink_data_url(image_url), True
-                max_tokens = 1024 if max_tokens <= 1536 else 1536
-            elif status == 429:
-                break  # real per-minute / per-day limit: retrying now only burns the quota
-            elif status == 400 and "reasoning" in msg and use_reasoning_off:
-                use_reasoning_off = False
-            elif use_json:
-                use_json = False
-            else:
-                break
-    raise last_exc
-
-def friendly_lab_error(exc: Exception) -> str:
-    msg = str(exc).lower()
-    status = getattr(exc, "status_code", None)
-    if "too large" in msg:
-        return "The photo is too big for the free AI plan. Crop it to just the results table and try again."
-    if status == 429:
-        return "The AI reader is busy (free plan limit). Wait one minute and try again."
-    if status == 401:
-        return "The AI key is not valid. Check GROQ_API_KEY in the backend .env file."
-    return f"The report could not be read ({short_error(exc)}). Try again, or ask the lab desk to upload it."
+def read_lab_image(image_bytes: bytes) -> list:
+    try:
+        image = prepare_lab_image(image_bytes)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise AIError("This file could not be opened as a picture. Use a JPG or PNG photo of the report.")
+    answer = ask_ollama([{"role": "user", "content": LAB_PROMPT, "images": [image]}], LAB_SCHEMA, 1800, temperature=0)
+    return verify_lab_results(answer.get("labResults"))
 
 @app.post("/api/ocr-lab")
 async def upload_lab_report(
+    request: Request,
     token: str = Form(...),
     file: UploadFile = File(...),
     code: str = Form(""),
@@ -789,41 +973,20 @@ async def upload_lab_report(
         if not db.query(PatientRecord).filter(PatientRecord.token == token).first():
             raise HTTPException(status_code=404, detail="Token not found. Register the patient at reception first.")
     else:
-        check_patient_access(db, token, code)
+        check_patient_access(db, token, code, request)
     image_bytes = await file.read()
     if len(image_bytes) > MAX_LAB_IMAGE_MB * 1024 * 1024:
         return JSONResponse(
             status_code=413,
             content={"status": "error", "detail": f"The photo is larger than {MAX_LAB_IMAGE_MB} MB. Take it again at a lower size, or crop it to the report."},
         )
-    b64_img = base64.b64encode(image_bytes).decode("utf-8")
-    mime_type = file.content_type or "image/png"
-
-    ocr_prompt = """
-    Extract all laboratory test names, measured values with units, and reference ranges from this lab report image.
-    Compare each value against its reference range and set status strictly to one of:
-    "Normal", "Abnormal (High)", "Abnormal (Low)", or "Manual Verification Required" if blurred/unreadable.
-    Read every row of the table. Do not explain anything; reply with only the JSON object, no other text.
-    Keep "value" and "range" short, exactly as printed.
-    Respond strictly in JSON format:
-    {
-      "labResults": [
-        {"test": "WBC Count", "value": "14.8 x10^3/uL", "range": "4.5 - 11.0", "status": "Abnormal (High)"}
-      ]
-    }
-    """
-
-    image_url = f"data:{mime_type};base64,{b64_img}"
     try:
-        parsed = read_lab_image(ocr_prompt, image_url, token)
-        extracted_labs = verify_lab_results(parsed.get("labResults", []))
-    except Exception as exc:
-        print(f"[ocr-lab] {OCR_MODEL} failed for {token}: {short_error(exc)}")
+        # Reading takes a while; a worker thread keeps the rest of the site responsive meanwhile.
+        extracted_labs = await run_in_threadpool(read_lab_image, image_bytes)
+    except AIError as exc:
+        print(f"[ocr-lab] failed for {token}: {exc}")
         # Never save placeholder values into a patient's record: the doctor would read them as real.
-        return JSONResponse(
-            status_code=502,
-            content={"status": "error", "detail": friendly_lab_error(exc)},
-        )
+        return JSONResponse(status_code=502, content={"status": "error", "detail": str(exc)})
 
     if not extracted_labs:
         return JSONResponse(
@@ -841,14 +1004,12 @@ async def upload_lab_report(
 
 @app.get("/api/queue")
 def get_queue(db: Session = Depends(get_db), doctor: Doctor = Depends(require_doctor)):
-    priority_rank = {"High Priority": 0, "Moderate": 1, "Low": 2}
-    records = db.query(PatientRecord).all()
+    records = sorted(db.query(PatientRecord).all(), key=queue_order)
     patients = []
     for r in records:
         p = format_patient(r)
         p["unreadMessages"] = count_unread(db, r.token, "patient")
         patients.append(p)
-    patients.sort(key=lambda p: (p["decision"] is not None, priority_rank.get(p["urgency"], 3)))
     return {"patients": patients}
 
 @app.post("/api/decision")
@@ -864,6 +1025,7 @@ def save_doctor_decision(req: DecisionRequest, db: Session = Depends(get_db), do
         "updatedAt": datetime.now().strftime("%I:%M %p"),
     })
     db.commit()
+    refresh_wait_estimates(db)   # everyone behind this patient moves up
     return {"status": "success", "decision": json.loads(record.doctor_decision)}
 
 @app.get("/api/doctor/messages/{token}")
@@ -886,26 +1048,28 @@ def doctor_send_message(token: str, req: MessageRequest, db: Session = Depends(g
 # ---------- Patient endpoints (identified by OPD token) ----------
 
 @app.post("/api/patient/verify")
-def verify_patient(req: VerifyRequest, db: Session = Depends(get_db)):
+def verify_patient(req: VerifyRequest, request: Request, db: Session = Depends(get_db)):
     """Used by the check-in page: is this token + code valid?"""
-    record = check_patient_access(db, req.token, req.code)
+    record = check_patient_access(db, req.token, req.code, request)
     return {"ok": True, "token": record.token, "name": record.name}
 
 @app.get("/api/patient/{token}")
-def get_patient_status(token: str, code: str = "", db: Session = Depends(get_db)):
-    record = check_patient_access(db, token, code)
+def get_patient_status(token: str, request: Request, code: str = "", db: Session = Depends(get_db)):
+    record = check_patient_access(db, token, code, request)
     data = format_patient(record)
     data["unreadMessages"] = count_unread(db, record.token, "doctor")
+    data["queuePosition"] = queue_position(db, record.token)
+    data["waitMins"] = wait_minutes(record) if data["queuePosition"] else None
     return data
 
 @app.get("/api/patient/{token}/messages")
-def patient_get_messages(token: str, code: str = "", mark_read: bool = False, db: Session = Depends(get_db)):
-    record = check_patient_access(db, token, code)
+def patient_get_messages(token: str, request: Request, code: str = "", mark_read: bool = False, db: Session = Depends(get_db)):
+    record = check_patient_access(db, token, code, request)
     return {"messages": thread_for(db, record.token, "doctor" if mark_read else None)}
 
 @app.post("/api/patient/{token}/messages")
-def patient_send_message(token: str, req: MessageRequest, code: str = "", db: Session = Depends(get_db)):
-    record = check_patient_access(db, token, code)
+def patient_send_message(token: str, req: MessageRequest, request: Request, code: str = "", db: Session = Depends(get_db)):
+    record = check_patient_access(db, token, code, request)
     text = req.text.strip()
     if not text:
         raise HTTPException(status_code=422, detail="Message is empty")
@@ -930,7 +1094,7 @@ def register_patient(req: RegisterRequest, db: Session = Depends(get_db), staff:
         age=req.age,
         gender=(req.gender or "").strip() or None,
         phone=(req.phone or "").strip() or None,
-        access_code="".join(secrets.choice(CODE_ALPHABET) for _ in range(4)),
+        access_code=new_access_code(),
         created_at=datetime.now().isoformat(timespec="seconds"),
         urgency="Awaiting triage",
         wait_estimate="Not yet estimated",
